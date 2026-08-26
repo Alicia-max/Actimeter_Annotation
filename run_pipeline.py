@@ -210,7 +210,9 @@ def _render_night_validation(state: Dict):
                             html.Div([html.Label("Sleep offset"),dcc.Input(id="offset-input",value=val_offset_str,placeholder="YYYY-MM-DD HH:MM",type="text",className="form-control")],className="col-md-4")],className="row mb-3"),
                 html.Button("Update plot",id="update-btn",className="btn btn-info me-2"),
                 html.Button("Validate night",id="validate-btn",className="btn btn-success me-2"),
-                html.Button("Previous night",id="prev-night-btn",className="btn btn-secondary me-2",disabled=(idx == 0),title="Undo the previous night and go back to it")],**_CARD),
+                html.Button("Previous night",id="prev-night-btn",className="btn btn-secondary me-2",disabled=(idx == 0),title="Undo the previous night and go back to it"),
+                html.Button("End & save",id="end-save-night-btn",className="btn btn-outline-dark me-2",
+                            title="Save this annotated night and end the session. Remaining nights will not be annotated.")],**_CARD),
 
         # Discard section
         html.Div([html.H6("Discard"),html.Div([dcc.Dropdown(id="discard-reason",options=[{"label": reason, "value": reason} for reason in cfg.discard_reasons],
@@ -303,7 +305,9 @@ def _render_nap_validation(state: Dict):
         *nap_cards,
         html.Div([
             html.Button("  Done with naps",     id="done-naps-btn",    className="btn btn-primary me-2"),
-            html.Button(" Back to onset/offset", id="back-to-night-btn", className="btn btn-secondary"),
+            html.Button(" Back to onset/offset", id="back-to-night-btn", className="btn btn-secondary me-2"),
+            html.Button("End & save", id="end-save-nap-btn", className="btn btn-outline-dark",
+                        title="Save this annotated night (including nap decisions) and end the session. Remaining nights will not be annotated."),
             html.P(state.get("message",""), className="text-danger mt-2"),
         ], **_CARD),
     ])
@@ -373,7 +377,9 @@ def _render_parameter_review(state: Dict):
         html.Div([
             html.Button("Save & continue",           id="confirm-btn",        className="btn btn-success me-2"),
             html.Button("Go back to onset/offset",   id="go-back-btn",        className="btn btn-info me-2"),
-            html.Button("Discard this night",         id="review-discard-btn", className="btn btn-warning"),
+            html.Button("Discard this night",         id="review-discard-btn", className="btn btn-warning me-2"),
+            html.Button("End & save",                 id="end-save-review-btn", className="btn btn-outline-dark",
+                        title="Save this annotated night and end the session. Remaining nights will not be annotated."),
         ], **_CARD),
         html.P(state.get("message",""), className="text-danger fw-bold"),
     ])
@@ -386,10 +392,17 @@ def _render_done(state: Dict):
     n_val  = sum(1 for r in nights if r.get("validation_status") == "validated")
     n_disc = sum(1 for r in nights if r.get("validation_status") == "discarded")
     n_naps = sum(1 for r in naps   if r.get("validation_status") == "accepted")
+    n_win  = len(D["windows"])
+    n_done = len(nights)
+    ended_early = n_done < n_win
 
     return html.Div([
         html.Div([
-            html.H3("Pipeline complete", className="text-success"),
+            html.H3("Annotation complete", className="text-success"),
+            html.P(
+                f"Ended after {n_done} of {n_win} windows. Remaining nights were not annotated.",
+                className="text-muted",
+            ) if ended_early else html.Div(),
             html.Ul([
                 html.Li(f"Validated nights: {n_val}"),
                 html.Li(f"Discarded nights: {n_disc}"),
@@ -462,17 +475,18 @@ def _register_callbacks(app):
     # Night validation → validate / discard night / discard recording / go back
     @app.callback(
         Output("state", "data", allow_duplicate=True),
-        Input("validate-btn",      "n_clicks"),
-        Input("discard-night-btn", "n_clicks"),
-        Input("discard-rec-btn",   "n_clicks"),
-        Input("prev-night-btn",    "n_clicks"),
+        Input("validate-btn",       "n_clicks"),
+        Input("discard-night-btn",  "n_clicks"),
+        Input("discard-rec-btn",    "n_clicks"),
+        Input("prev-night-btn",     "n_clicks"),
+        Input("end-save-night-btn", "n_clicks"),
         State("onset-input",    "value"),
         State("offset-input",   "value"),
         State("discard-reason", "value"),
         State("state", "data"),
         prevent_initial_call=True,
     )
-    def handle_night_actions(v_n, dn_n, dr_n, prev_n, onset_val, offset_val, reason, state):
+    def handle_night_actions(v_n, dn_n, dr_n, prev_n, end_n, onset_val, offset_val, reason, state):
         D   = _D
         tid = ctx.triggered_id
         # Ghost fire when buttons are torn down on step change (n_clicks becomes None)
@@ -481,6 +495,7 @@ def _register_callbacks(app):
             "discard-night-btn": dn_n,
             "discard-rec-btn": dr_n,
             "prev-night-btn": prev_n,
+            "end-save-night-btn": end_n,
         }
         if tid not in click_map or not click_map[tid]:
             return no_update
@@ -491,36 +506,11 @@ def _register_callbacks(app):
         window = D["windows"][idx]
 
         if tid == "validate-btn":
-            onset  = parse_ts_input(onset_val,  window["window_start"])
-            offset = parse_ts_input(offset_val, window["window_start"])
-            if onset is None or offset is None:
-                state["message"] = " Both onset and offset must be set."
+            err, validated, params, onset, offset = _build_validated_night(
+                D, window, onset_val, offset_val)
+            if err:
+                state["message"] = err
                 return state
-            if onset >= offset:
-                state["message"] = " Onset must be before offset."
-                return state
-
-            diary_row = match_diary_to_window(window, D["diary"], D["config"].analysis_day_start_hour)
-            algo_onset, algo_offset = detect_main_sleep(D["roe"], window, D["config"])
-
-            validated = {
-                "participant_id":          D["participant_id"],
-                "source_file":             D["source_file"],
-                "sleep_onset_algorithm":   ts_str(algo_onset),
-                "sleep_offset_algorithm":  ts_str(algo_offset),
-                "sleep_onset_validated":   onset,
-                "sleep_offset_validated":  offset,
-                "manual_onset_correction": onset != algo_onset if algo_onset else True,
-                "manual_offset_correction":offset != algo_offset if algo_offset else True,
-                "validation_status":       "validated",
-                "discard_reason":          "",
-            }
-
-            params = calculate_sleep_parameters(
-                window, validated, diary_row,
-                D["activity"],
-                D["config"], D["logger"],
-            )
 
             candidate_naps = detect_candidate_naps(
                 D["roe"], window, onset, offset, D["nonwear"], D["config"])
@@ -533,6 +523,16 @@ def _register_callbacks(app):
             state["message"]     = ""
             state["step"]        = "nap_validation"
             return state
+
+        if tid == "end-save-night-btn":
+            err, _validated, params, _onset, _offset = _build_validated_night(
+                D, window, onset_val, offset_val)
+            if err:
+                state["message"] = err
+                return state
+            params = _serializable(params)
+            params["number_of_naps"] = 0
+            return _save_night_and_end(state, D, params)
 
         if tid == "discard-night-btn":
             D["logger"].warning(f"Night {idx+1} discarded: {reason}")
@@ -593,6 +593,7 @@ def _register_callbacks(app):
         Output("state", "data", allow_duplicate=True),
         Input("done-naps-btn",     "n_clicks"),
         Input("back-to-night-btn", "n_clicks"),
+        Input("end-save-nap-btn",  "n_clicks"),
         State({"type": "nap-onset",    "index": ALL}, "value"),
         State({"type": "nap-offset",   "index": ALL}, "value"),
         State({"type": "nap-decision", "index": ALL}, "value"),
@@ -600,10 +601,14 @@ def _register_callbacks(app):
         State("state", "data"),
         prevent_initial_call=True,
     )
-    def done_naps(n, back_n, onsets, offsets, decisions, reasons, state):
+    def done_naps(n, back_n, end_n, onsets, offsets, decisions, reasons, state):
         D   = _D
         tid = ctx.triggered_id
-        click_map = {"done-naps-btn": n, "back-to-night-btn": back_n}
+        click_map = {
+            "done-naps-btn": n,
+            "back-to-night-btn": back_n,
+            "end-save-nap-btn": end_n,
+        }
         if tid not in click_map or not click_map[tid]:
             return no_update
         if state.get("step") != "nap_validation":
@@ -651,6 +656,8 @@ def _register_callbacks(app):
         params["number_of_naps"] = accepted_count
         state["current_params"]  = params
         state["naps"].extend(validated_naps)
+        if tid == "end-save-nap-btn":
+            return _save_night_and_end(state, D, params)
         state["step"] = "parameter_review"
         state["message"] = ""
         return state
@@ -658,13 +665,14 @@ def _register_callbacks(app):
     # Parameter review → confirm / go back / discard
     @app.callback(
         Output("state", "data", allow_duplicate=True),
-        Input("confirm-btn",        "n_clicks"),
-        Input("go-back-btn",        "n_clicks"),
-        Input("review-discard-btn", "n_clicks"),
+        Input("confirm-btn",         "n_clicks"),
+        Input("go-back-btn",         "n_clicks"),
+        Input("review-discard-btn",  "n_clicks"),
+        Input("end-save-review-btn", "n_clicks"),
         State("state", "data"),
         prevent_initial_call=True,
     )
-    def handle_review(c_n, gb_n, d_n, state):
+    def handle_review(c_n, gb_n, d_n, end_n, state):
         D   = _D
         tid = ctx.triggered_id
         # Ghost fire: after Save & continue, confirm-btn is removed from the DOM and
@@ -673,6 +681,7 @@ def _register_callbacks(app):
             "confirm-btn": c_n,
             "go-back-btn": gb_n,
             "review-discard-btn": d_n,
+            "end-save-review-btn": end_n,
         }
         if tid not in click_map or not click_map[tid]:
             return no_update
@@ -692,6 +701,10 @@ def _register_callbacks(app):
             state["step"] = "done" if state["current_window_idx"] >= len(D["windows"]) \
                             else "night_validation"
             return state
+
+        if tid == "end-save-review-btn":
+            params = state.get("current_params", {})
+            return _save_night_and_end(state, D, params)
 
         if tid == "go-back-btn":
             state["step"]    = "night_validation"
@@ -721,6 +734,57 @@ def _register_callbacks(app):
             return state
 
         return no_update
+
+
+def _build_validated_night(D: Dict, window: Dict, onset_val, offset_val):
+    """Parse onset/offset and compute sleep parameters for the current window.
+
+    Returns (error_message, validated, params, onset, offset).
+    On error, validated / params / onset / offset are None.
+    """
+    onset  = parse_ts_input(onset_val,  window["window_start"])
+    offset = parse_ts_input(offset_val, window["window_start"])
+    if onset is None or offset is None:
+        return " Both onset and offset must be set.", None, None, None, None
+    if onset >= offset:
+        return " Onset must be before offset.", None, None, None, None
+
+    diary_row = match_diary_to_window(window, D["diary"], D["config"].analysis_day_start_hour)
+    algo_onset, algo_offset = detect_main_sleep(D["roe"], window, D["config"])
+    validated = {
+        "participant_id":           D["participant_id"],
+        "source_file":              D["source_file"],
+        "sleep_onset_algorithm":    ts_str(algo_onset),
+        "sleep_offset_algorithm":   ts_str(algo_offset),
+        "sleep_onset_validated":    onset,
+        "sleep_offset_validated":   offset,
+        "manual_onset_correction":  onset != algo_onset if algo_onset else True,
+        "manual_offset_correction": offset != algo_offset if algo_offset else True,
+        "validation_status":        "validated",
+        "discard_reason":           "",
+    }
+    params = calculate_sleep_parameters(
+        window, validated, diary_row,
+        D["activity"], D["config"], D["logger"],
+    )
+    return "", validated, params, onset, offset
+
+
+def _save_night_and_end(state: Dict, D: Dict, params: Dict) -> Dict:
+    """Append the current night, persist CSVs, and end the annotation session."""
+    idx = state["current_window_idx"]
+    remaining = len(D["windows"]) - (idx + 1)
+    state["nights"].append(params)
+    D["logger"].info(
+        f"Night {idx+1} validated and saved. Annotation ended by user "
+        f"({remaining} remaining window(s) left unannotated)."
+    )
+    state["current_window_idx"] += 1
+    state["edit_onset"] = state["edit_offset"] = None
+    state["message"] = ""
+    state["step"] = "done"
+    _persist(state, D)
+    return state
 
 
 def _persist(state: Dict, D: Dict) -> None:
