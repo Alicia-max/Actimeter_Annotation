@@ -23,6 +23,7 @@ class Config:
     # Algorithms
     roe_threshold: float
     roe_min_seed_period: str
+    roe_min_window_min: int
     nonwear_min_consecutive_zero_min: float
 
     # Naps

@@ -79,7 +79,8 @@ def save_results(nights: List[Dict], naps: List[Dict], output_dir: Path,
 
     validated = [r for r in nights if r.get("validation_status") == "validated"]
     excluded  = [r for r in nights
-                 if r.get("validation_status") in ("discarded", "recording_discarded")]
+                 if r.get("validation_status") in (
+                     "discarded", "recording_discarded", "manual_nap_only")]
 
     validated_path = output_dir / f"{subject_id}_sleep_parameters.csv"
     excluded_path  = output_dir / f"{subject_id}_excluded-night.csv"
@@ -285,6 +286,42 @@ def _render_nap_validation(state: Dict):
     if not nap_cards:
         nap_cards = [html.P("No candidate naps found for this window.", className="text-muted")]
 
+    unscored_min = short_unscored_minutes(D["roe"], window, D["config"].roe_min_window_min)
+    manual_block = html.Div([
+        html.H6("Unscored stretch"),
+        html.P(
+            f"{unscored_min:.0f} min in this window are shorter than "
+            f"{D['config'].roe_min_window_min} min, so Roenneberg was not applied there. "
+            "Use the activity plot to decide whether that stretch is a nap.",
+            className="text-muted",
+        ),
+        dcc.RadioItems(
+            id="tail-nap-decision",
+            options=[{"label": " No nap", "value": "no"},
+                     {"label": " Nap", "value": "yes"}],
+            value="no",
+            inline=True,
+            className="mb-2",
+        ),
+        html.Div([
+            html.Div([
+                html.Label("Nap onset"),
+                dcc.Input(id="tail-nap-onset", type="text", placeholder="YYYY-MM-DD HH:MM",
+                          className="form-control"),
+            ], className="col-md-4"),
+            html.Div([
+                html.Label("Nap offset"),
+                dcc.Input(id="tail-nap-offset", type="text", placeholder="YYYY-MM-DD HH:MM",
+                          className="form-control"),
+            ], className="col-md-4"),
+        ], className="row"),
+    ], **_CARD) if unscored_min else html.Div([
+        dcc.RadioItems(id="tail-nap-decision", options=[{"label": " No nap", "value": "no"}],
+                       value="no", style={"display": "none"}),
+        dcc.Input(id="tail-nap-onset", type="text", style={"display": "none"}),
+        dcc.Input(id="tail-nap-offset", type="text", style={"display": "none"}),
+    ])
+
     return html.Div([
         html.Div([
             html.H4(f"Nap validation — window {idx+1}, {window['analysis_date']}"),
@@ -303,12 +340,69 @@ def _render_nap_validation(state: Dict):
             ], className="text-muted"),
         ], **_CARD),
         *nap_cards,
+        manual_block,
         html.Div([
             html.Button("  Done with naps",     id="done-naps-btn",    className="btn btn-primary me-2"),
             html.Button(" Back to onset/offset", id="back-to-night-btn", className="btn btn-secondary me-2"),
             html.Button("End & save", id="end-save-nap-btn", className="btn btn-outline-dark",
                         title="Save this annotated night (including nap decisions) and end the session. Remaining nights will not be annotated."),
             html.P(state.get("message",""), className="text-danger mt-2"),
+        ], **_CARD),
+    ])
+
+
+def _render_manual_nap(state: Dict):
+    """Activity plot only. The window is too short for Roenneberg."""
+    D = _D
+    idx = state["current_window_idx"]
+    if idx >= len(D["windows"]):
+        return _render_done(state)
+    window = D["windows"][idx]
+    fig = build_nap_figure(
+        D["activity"], D["roe"], D["nonwear"],
+        window, [],
+        epoch_s=D["config"].epoch_s,
+        title=(f"Window {idx+1}/{len(D['windows'])} — {window['analysis_date']} "
+               f"({window.get('duration_min', 0):.0f} min)"),
+    )
+    msg = state.get("message", "")
+    return html.Div([
+        html.Div([
+            html.H4(f"Short window — {window['analysis_date']}"),
+            html.P(
+                f"This window is {window.get('duration_min', 0):.0f} min, under "
+                f"{D['config'].roe_min_window_min} min, so Roenneberg was not applied. "
+                "Decide from the activity plot whether there is a nap.",
+                className="text-muted",
+            ),
+            dcc.Graph(id="manual-nap-graph", figure=fig, config={"scrollZoom": True}),
+        ], **_CARD),
+        html.Div([
+            dcc.RadioItems(
+                id="manual-nap-decision",
+                options=[{"label": " No nap", "value": "no"},
+                         {"label": " Nap", "value": "yes"}],
+                value="no",
+                inline=True,
+                className="mb-3",
+            ),
+            html.Div([
+                html.Div([
+                    html.Label("Nap onset"),
+                    dcc.Input(id="manual-nap-onset", type="text",
+                              placeholder="YYYY-MM-DD HH:MM", className="form-control"),
+                ], className="col-md-4"),
+                html.Div([
+                    html.Label("Nap offset"),
+                    dcc.Input(id="manual-nap-offset", type="text",
+                              placeholder="YYYY-MM-DD HH:MM", className="form-control"),
+                ], className="col-md-4"),
+            ], className="row mb-3"),
+            html.Button("Save and continue", id="save-manual-nap-btn", className="btn btn-primary me-2"),
+            html.Button("Previous window", id="prev-manual-nap-btn", className="btn btn-secondary me-2",
+                        disabled=(idx == 0)),
+            html.Button("End & save", id="end-manual-nap-btn", className="btn btn-outline-dark"),
+            (html.P(msg, className="text-danger fw-bold mt-2") if msg else html.Div()),
         ], **_CARD),
     ])
 
@@ -391,6 +485,7 @@ def _render_done(state: Dict):
     naps   = state.get("naps",   [])
     n_val  = sum(1 for r in nights if r.get("validation_status") == "validated")
     n_disc = sum(1 for r in nights if r.get("validation_status") == "discarded")
+    n_short = sum(1 for r in nights if r.get("validation_status") == "manual_nap_only")
     n_naps = sum(1 for r in naps   if r.get("validation_status") == "accepted")
     n_win  = len(D["windows"])
     n_done = len(nights)
@@ -406,6 +501,7 @@ def _render_done(state: Dict):
             html.Ul([
                 html.Li(f"Validated nights: {n_val}"),
                 html.Li(f"Discarded nights: {n_disc}"),
+                html.Li(f"Short windows reviewed by hand: {n_short}"),
                 html.Li(f"Accepted naps:    {n_naps}"),
             ]),
             html.P(["Results saved in: ", html.Code(str(D["output_dir"]))]),
@@ -419,6 +515,81 @@ def _render_done(state: Dict):
     ])
 
 
+def _next_step(idx: int) -> str:
+    """Night validation, or the manual nap screen when Roenneberg was not applied."""
+    windows = _D["windows"]
+    if idx >= len(windows):
+        return "done"
+    if not windows[idx].get("roe_applied", True):
+        return "manual_nap"
+    return "night_validation"
+
+
+def _manual_nap_row(D: Dict, window: Dict, onset_s: str, offset_s: str, nap_number: int):
+    """Build one hand-entered nap, or return an error message."""
+    onset = parse_ts_input(onset_s or "", window["window_start"])
+    offset = parse_ts_input(offset_s or "", window["window_start"])
+    if onset is None or offset is None:
+        return "Set both nap onset and offset.", None
+    if onset >= offset:
+        return "Nap onset must be before offset.", None
+    return "", {
+        "participant_id":       D["participant_id"],
+        "source_file":          D["source_file"],
+        "analysis_date":        window["analysis_date"],
+        "window_start":         str(window["window_start"]),
+        "nap_number":           nap_number,
+        "nap_onset_algorithm":  "",
+        "nap_offset_algorithm": "",
+        "nap_onset_validated":  ts_str(onset),
+        "nap_offset_validated": ts_str(offset),
+        "nap_duration_min":     round((offset - onset).total_seconds() / 60.0, 1),
+        "manual_correction":    True,
+        "validation_status":    "accepted",
+        "rejection_reason":     "",
+    }
+
+
+def _short_window_row(D: Dict, window: Dict, marked_nap: bool) -> Dict:
+    reason = (
+        f"window shorter than {D['config'].roe_min_window_min} min — nap marked by hand"
+        if marked_nap else
+        f"window shorter than {D['config'].roe_min_window_min} min — no nap"
+    )
+    return {
+        "participant_id":    D["participant_id"],
+        "source_file":       D["source_file"],
+        "analysis_date":     window["analysis_date"],
+        "window_start":      str(window["window_start"]),
+        "window_end":        str(window["window_end"]),
+        "incomplete_window": window["incomplete_window"],
+        "validation_status": "manual_nap_only",
+        "discard_reason":    reason,
+        "validation_timestamp": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def _retreat(state: Dict, D: Dict) -> Dict:
+    """Undo the previous saved window and open it again."""
+    idx = state["current_window_idx"]
+    if idx <= 0:
+        state["message"] = "Already at the first window, cannot go back."
+        return state
+    popped = state["nights"].pop() if state["nights"] else None
+    if popped and popped.get("validation_status") == "manual_nap_only":
+        window_start = popped.get("window_start")
+        state["naps"] = [
+            nap for nap in state.get("naps", [])
+            if nap.get("window_start") != window_start
+        ]
+    state["current_window_idx"] -= 1
+    state["edit_onset"] = state["edit_offset"] = None
+    state["message"] = "Returned to previous window"
+    state["step"] = _next_step(state["current_window_idx"])
+    _persist(state, D)
+    return state
+
+
 # ── Callback registration ────────────────────────────────────────────────────
 
 def _register_callbacks(app):
@@ -427,6 +598,7 @@ def _register_callbacks(app):
         step = state.get("step", "overview")
         if step == "overview":            return _render_overview(state)
         if step == "night_validation":    return _render_night_validation(state)
+        if step == "manual_nap":          return _render_manual_nap(state)
         if step == "nap_validation":      return _render_nap_validation(state)
         if step == "parameter_review":    return _render_parameter_review(state)
         return _render_done(state)
@@ -442,7 +614,7 @@ def _register_callbacks(app):
         # Ignore ghost fires when the button is removed from the layout
         if not n or state.get("step") != "overview":
             return no_update
-        state["step"] = "night_validation"
+        state["step"] = _next_step(state["current_window_idx"])
         state["edit_onset"] = state["edit_offset"] = None
         state["message"] = ""
         return state
@@ -552,10 +724,7 @@ def _register_callbacks(app):
             state["current_window_idx"] += 1
             state["edit_onset"] = state["edit_offset"] = None
             state["message"]    = ""
-            if state["current_window_idx"] >= len(D["windows"]):
-                state["step"] = "done"
-            else:
-                state["step"] = "night_validation"
+            state["step"] = _next_step(state["current_window_idx"])
             return state
 
         if tid == "discard-rec-btn":
@@ -572,21 +741,57 @@ def _register_callbacks(app):
             return state
 
         if tid == "prev-night-btn":
-            if idx <= 0:
-                state["message"] = " Already at the first window, cannot go back."
-                return state
-            # Remove the last saved night (undo it) and step back
-            if state["nights"]:
-                state["nights"].pop()
-            state["current_window_idx"] -= 1
-            state["edit_onset"]  = None
-            state["edit_offset"] = None
-            state["message"]     = "Returned to previous night"
-            state["step"]        = "night_validation"
-            _persist(state, D)
-            return state
+            return _retreat(state, D)
 
         return no_update
+
+    # Short window → nap yes/no, from the activity plot only
+    @app.callback(
+        Output("state", "data", allow_duplicate=True),
+        Input("save-manual-nap-btn", "n_clicks"),
+        Input("prev-manual-nap-btn", "n_clicks"),
+        Input("end-manual-nap-btn", "n_clicks"),
+        State("manual-nap-decision", "value"),
+        State("manual-nap-onset", "value"),
+        State("manual-nap-offset", "value"),
+        State("state", "data"),
+        prevent_initial_call=True,
+    )
+    def handle_manual_nap(save_n, prev_n, end_n, decision, onset_s, offset_s, state):
+        D = _D
+        tid = ctx.triggered_id
+        click_map = {
+            "save-manual-nap-btn": save_n,
+            "prev-manual-nap-btn": prev_n,
+            "end-manual-nap-btn": end_n,
+        }
+        if tid not in click_map or not click_map[tid]:
+            return no_update
+        if state.get("step") != "manual_nap":
+            return no_update
+        if tid == "prev-manual-nap-btn":
+            return _retreat(state, D)
+
+        idx = state["current_window_idx"]
+        window = D["windows"][idx]
+        marked = decision == "yes"
+        if marked:
+            err, nap = _manual_nap_row(D, window, onset_s, offset_s, 1)
+            if err:
+                state["message"] = err
+                return state
+            state["naps"].append(nap)
+        state["nights"].append(_short_window_row(D, window, marked))
+        D["logger"].info(
+            f"Window {idx+1} ({window.get('duration_min')} min) saved without Roenneberg "
+            f"({'nap' if marked else 'no nap'})."
+        )
+        _persist(state, D)
+        state["current_window_idx"] += 1
+        state["edit_onset"] = state["edit_offset"] = None
+        state["message"] = ""
+        state["step"] = "done" if tid == "end-manual-nap-btn" else _next_step(state["current_window_idx"])
+        return state
 
     # Nap validation → done / back to night validation
     @app.callback(
@@ -598,10 +803,14 @@ def _register_callbacks(app):
         State({"type": "nap-offset",   "index": ALL}, "value"),
         State({"type": "nap-decision", "index": ALL}, "value"),
         State({"type": "nap-reason",   "index": ALL}, "value"),
+        State("tail-nap-decision", "value"),
+        State("tail-nap-onset", "value"),
+        State("tail-nap-offset", "value"),
         State("state", "data"),
         prevent_initial_call=True,
     )
-    def done_naps(n, back_n, end_n, onsets, offsets, decisions, reasons, state):
+    def done_naps(n, back_n, end_n, onsets, offsets, decisions, reasons,
+                  tail_decision, tail_onset, tail_offset, state):
         D   = _D
         tid = ctx.triggered_id
         click_map = {
@@ -651,6 +860,15 @@ def _register_callbacks(app):
                 "rejection_reason":  reason or "",
             })
 
+        window = D["windows"][idx]
+        if tail_decision == "yes":
+            err, nap = _manual_nap_row(
+                D, window, tail_onset, tail_offset, len(validated_naps) + 1)
+            if err:
+                state["message"] = err
+                return state
+            validated_naps.append(nap)
+
         accepted_count = sum(1 for nap in validated_naps if nap["validation_status"] == "accepted")
         params = state.get("current_params", {})
         params["number_of_naps"] = accepted_count
@@ -698,8 +916,7 @@ def _register_callbacks(app):
             state["current_window_idx"] += 1
             state["edit_onset"] = state["edit_offset"] = None
             state["message"]    = ""
-            state["step"] = "done" if state["current_window_idx"] >= len(D["windows"]) \
-                            else "night_validation"
+            state["step"] = _next_step(state["current_window_idx"])
             return state
 
         if tid == "end-save-review-btn":
@@ -729,8 +946,7 @@ def _register_callbacks(app):
             state["current_window_idx"] += 1
             state["edit_onset"] = state["edit_offset"] = None
             state["message"]    = ""
-            state["step"] = "done" if state["current_window_idx"] >= len(D["windows"]) \
-                            else "night_validation"
+            state["step"] = _next_step(state["current_window_idx"])
             return state
 
         return no_update
@@ -839,6 +1055,7 @@ def run_pipeline(subject: str, agd_path: str, diary_path: Optional[str], output_
     roe = run_sleep_wake_algorithm(raw, config, log)
     nonwear = detect_nonwear(raw.data, config)
     windows = create_analysis_windows(raw, config, log)
+    roe = clear_roe_on_short_windows(roe, windows)
     diary = None
     if diary_path:
         try:

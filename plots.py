@@ -63,6 +63,17 @@ def _robust_ymax(act: pd.Series, percentile: float = 98.0) -> float:
     return max(mx * 1.02, 1.0)
 
 
+def _roe_labels(values) -> List[str]:
+    """Hover text for the Roenneberg trace. NaN means the algorithm was not applied."""
+    labels = []
+    for value in values:
+        if pd.isna(value):
+            labels.append("not scored")
+        else:
+            labels.append(str(int(value)))
+    return labels
+
+
 def _vlines_and_annotations(diary_row, algo_onset, algo_offset, val_onset, val_offset):
     """Return (shapes, annotations) for the night-validation figure.
 
@@ -183,7 +194,7 @@ def build_night_figure(
             name="Roenneberg (1=sleep)",
             mode="lines", line=dict(color=_C["roe"], width=2),
             hovertemplate="%{x|%H:%M:%S}<br>Roe=%{text}<extra></extra>",
-            text=roe_w.values.astype(int).astype(str).tolist(),
+            text=_roe_labels(roe_w.values),
         ),
     ]
 
@@ -325,7 +336,7 @@ def build_nap_figure(
             name="Roenneberg (1=sleep)",
             mode="lines", line=dict(color=_C["roe"], width=2),
             hovertemplate="%{x|%H:%M:%S}<br>Roe=%{text}<extra></extra>",
-            text=roe_w.values.astype(int).astype(str).tolist(),
+            text=_roe_labels(roe_w.values),
         ),
     ]
 

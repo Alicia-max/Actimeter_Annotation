@@ -1,5 +1,5 @@
 # ── Recording ─────────────────────────────────────────────────────────────────
-epoch_s: 10                    # Epoch duration in seconds
+epoch_s: 60                     # Epoch duration in seconds (must match the AGD file)
 min_recording_hours: 24.0       # Minimum recording length to be analysed
 analysis_day_start_hour: 17     # Start of each analysis day (17:00 → 17:00)
 
@@ -7,6 +7,8 @@ analysis_day_start_hour: 17     # Start of each analysis day (17:00 → 17:00)
 # Roenneberg — main sleep window boundaries (1 = sleep/rest)
 roe_threshold: 0.15
 roe_min_seed_period: "30Min"
+# Stretches shorter than this are not scored. The annotator decides from the plot.
+roe_min_window_min: 32
 
 # ── Non-wear detection ────────────────────────────────────────────────────────
 nonwear_min_consecutive_zero_min: 90.0  # Consecutive zero-count minutes

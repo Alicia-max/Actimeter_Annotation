@@ -15,6 +15,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import pyActigraphy
+from pyActigraphy.sleep.scoring.roenneberg import (
+    _clean_sleep_bout,
+    _extract_trend,
+    _find_sleep_bout_seeds,
+    _sleep_wake_categorization,
+)
 from config import Config
 
 def load_actigraphy_file(path: str, logger: logging.Logger) -> Any:
@@ -89,21 +95,126 @@ def detect_nonwear(data: pd.Series, config: Config) -> pd.Series:
 
 
 
+def _minutes_between(start: pd.Timestamp, end: pd.Timestamp) -> float:
+    return (end - start).total_seconds() / 60.0
+
+
+def _roe_min_epochs(index: pd.DatetimeIndex, min_window_min: float) -> int:
+    """Epochs in `min_window_min`. A shorter slice crashes pyActigraphy's peak finder."""
+    freq = index.freq
+    if freq is None:
+        inferred = pd.infer_freq(index)
+        if inferred is None:
+            raise ValueError("Actigraphy index has no frequency; cannot run Roenneberg.")
+        freq = pd.tseries.frequencies.to_offset(inferred)
+    return int(np.ceil(pd.Timedelta(minutes=min_window_min) / freq))
+
+
 def run_sleep_wake_algorithm(raw, config: Config, logger: logging.Logger):
-    """Run Roenneberg for main sleep window boundaries (1 = sleep/rest)."""
-    seed = config.roe_min_seed_period
-    roe = None
-    try:
-        logger.info(f"Roenneberg (threshold={config.roe_threshold}, seed={seed})")
-        roe = raw.Roenneberg(threshold=config.roe_threshold, min_seed_period=seed)
-    except ValueError as exc:
-        if "negative dimensions" in str(exc):
-            logger.warning(f"Roenneberg seed={seed} failed ({exc}), retrying with larger seed…")
+    """Run Roenneberg for main sleep window boundaries (1 = sleep/rest).
+
+    A candidate that does not leave at least `roe_min_window_min` of data is not
+    scored (NaN). The activity plot stays available so the annotator can decide
+    whether that stretch is a nap.
+    """
+    data = raw.data
+    min_window = float(config.roe_min_window_min)
+    duration_min = _minutes_between(data.index[0], data.index[-1])
+    logger.info(
+        f"Roenneberg (threshold={config.roe_threshold}, seed={config.roe_min_seed_period}, "
+        f"min window={min_window:.0f} min)"
+    )
+    if duration_min < min_window:
+        logger.warning(
+            f"Recording is {duration_min:.0f} min, shorter than {min_window:.0f} min. "
+            "Roenneberg not applied."
+        )
+        return pd.Series(np.nan, index=data.index, name="roenneberg")
+
+    trend = _extract_trend(data, period="24h", min_period="12h")
+    sw = _sleep_wake_categorization(data, trend, threshold=config.roe_threshold).copy()
+    seeds = _find_sleep_bout_seeds(sw.fillna(0), min_period=config.roe_min_seed_period)
+    if len(seeds) == 0:
+        logger.warning("Roenneberg found no sleep seed. No automatic sleep episode.")
+        return sw.fillna(0)
+
+    min_epochs = _roe_min_epochs(sw.index, min_window)
+    sw.iloc[:sw.index.get_loc(seeds[0])] = sw.iloc[:sw.index.get_loc(seeds[0])].replace(1, 0)
+
+    scored = []
+    for seed in seeds:
+        if scored and seed < scored[-1][1]:
+            continue
+        if scored:
+            start = sw.index.get_loc(scored[-1][1]) + 1
+            stop = sw.index.get_loc(seed)
+            sw.iloc[start:stop] = sw.iloc[start:stop].replace(1, 0)
+
+        bout = sw.loc[seed:seed + pd.Timedelta("12h")]
+        if len(bout) < min_epochs:
+            logger.warning(
+                f"Roenneberg skipped from {seed}: {len(bout)} epochs "
+                f"left, under {min_window:.0f} min. Left unscored for manual nap review."
+            )
+            sw.loc[seed:] = np.nan
+            break
+        try:
+            sleep_offset = _clean_sleep_bout(bout, period="12h", r_consec_below="30Min")
+        except ValueError as exc:
+            logger.warning(f"Roenneberg skipped seed at {seed} ({exc}). Left unscored.")
+            sw.loc[seed:] = np.nan
+            break
+        if sleep_offset is not None:
+            sw.loc[seed:sleep_offset] = 1
+            scored.append((seed, sleep_offset))
+
+    if scored:
+        tail_start = sw.index.get_loc(scored[-1][1]) + 1
+        sw.iloc[tail_start:] = sw.iloc[tail_start:].replace(1, 0)
+    logger.info(f"  Roenneberg scored {len(scored)} sleep episode(s).")
+    return sw
+
+
+def short_unscored_minutes(roe: pd.Series, window: Dict, min_window_min: float) -> float:
+    """Minutes of NaN runs shorter than `min_window_min` inside one analysis window.
+
+    Long NaN edges (the Roenneberg trend warm-up) are ignored. A short unscored
+    tail is the stretch the annotator may still mark as a nap.
+    """
+    seg = roe.loc[window["window_start"]:window["window_end"]]
+    if seg.empty or not seg.isna().any():
+        return 0.0
+    is_nan = seg.isna().to_numpy()
+    total = 0.0
+    i = 0
+    while i < len(is_nan):
+        if not is_nan[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < len(is_nan) and is_nan[j]:
+            j += 1
+        if i > 0:
+            step = seg.index[i] - seg.index[i - 1]
+        elif j < len(seg):
+            step = seg.index[j] - seg.index[j - 1]
         else:
-            raise
-    if roe is None:
-        raise RuntimeError("Roenneberg failed for all seed candidates. Recording may be too short or fragmented.")
-    return roe
+            step = pd.Timedelta(minutes=min_window_min)
+        run_min = ((seg.index[j - 1] - seg.index[i]) + step).total_seconds() / 60.0
+        if run_min < min_window_min:
+            total += run_min
+        i = j
+    return round(total, 1)
+
+
+def clear_roe_on_short_windows(roe: pd.Series, windows: List[Dict]) -> pd.Series:
+    """Drop automatic scores on analysis windows that are too short to score."""
+    scored = roe.copy()
+    for window in windows:
+        if window.get("roe_applied", True):
+            continue
+        scored.loc[window["window_start"]:window["window_end"]] = np.nan
+    return scored
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -126,12 +237,21 @@ def create_analysis_windows(raw, config: Config, logger: logging.Logger) -> List
         label_date = (win_start + pd.Timedelta(hours=6)).date()
         # Incomplete = truncated at recording edges (not a full 17:00→17:00 day)
         incomplete = (win_start.time() != bound_time) or (actual_end < win_end)
+        duration_min = _minutes_between(win_start, actual_end)
+        roe_applied = duration_min >= config.roe_min_window_min
+        if not roe_applied:
+            logger.warning(
+                f"  Window {len(windows) + 1} is {duration_min:.0f} min, "
+                f"under {config.roe_min_window_min} min. Roenneberg not applied."
+            )
         windows.append({
             "window_idx":         len(windows),
             "window_start":       win_start,
             "window_end":         actual_end,
             "analysis_date":      str(label_date),
             "incomplete_window":  incomplete,
+            "roe_applied":        roe_applied,
+            "duration_min":       round(duration_min, 1),
         })
 
         win_start = win_end
@@ -216,7 +336,8 @@ def extract_episodes(series: pd.Series, value: int = 1) -> List[Tuple]:
 
 def detect_main_sleep(roe: pd.Series, window: Dict, config: Config):
     ws, we = window["window_start"], window["window_end"]
-    win_roe = roe.loc[ws:we].astype(int)
+    # Unscored (NaN) epochs are not sleep. They stay blank on the plot.
+    win_roe = roe.loc[ws:we].fillna(0).astype(int)
     if win_roe.empty or win_roe.sum() == 0:
         return None, None
     episodes = extract_episodes(win_roe, value=1)
@@ -231,7 +352,7 @@ def detect_candidate_naps(roe, window, main_onset, main_offset,
     ws, we = window["window_start"], window["window_end"]
     ds = int(config.daytime_start.split(":")[0])
     de = int(config.daytime_end.split(":")[0])
-    win_roe = roe.loc[ws:we].astype(int)
+    win_roe = roe.loc[ws:we].fillna(0).astype(int)
     episodes = extract_episodes(win_roe, value=1)
     naps = []
     for onset, offset in episodes:
