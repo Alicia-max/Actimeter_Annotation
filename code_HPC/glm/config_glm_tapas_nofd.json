@@ -1,0 +1,57 @@
+{
+    "base_config": "../linear_decoder/config.json",
+    "dataset_root": "/home/users/m/milloz/scratch/bids_etude",
+    "output_root": "/home/users/m/milloz/scratch/bids_etude/derivatives/glm_tapas_noFD_wholebrain",
+    "video1_func_root": "/home/users/m/milloz/scratch/bids_etude/derivatives/alex/fmri_to_video1/outputs",
+    "video1_masks_dir": "/home/users/m/milloz/scratch/bids_etude/derivatives/masks",
+    "roi_masks": {
+        "brain": "sub-{subject}_meanvideo1_mask.nii.gz",
+        "hippocampal": "s4_sub-{subject}_MTL_mask_bin.nii.gz"
+    },
+    "runs_video_override": {
+        "24": ["01", "03", "04"]
+    },
+    "tr": 1.5,
+    "fd_threshold": null,
+    "smoothing_fwhm": 4.0,
+    "n_jobs": 4,
+    "physio_tapas": {
+        "output_dir": "/home/users/m/milloz/scratch/bids_etude/derivatives/physio_tapas",
+        "output_suffix": ""
+    },
+    "tasks": {
+        "video": {
+            "hrf_model": "spm",
+            "drift_model": "cosine",
+            "high_pass": 0.01,
+            "drift_order": 1,
+            "order": ["map", "landscape", "sport", "face", "room", "no_task", "qe",
+                      "mem_landscape", "mem_sport", "mem_face", "mem_room"],
+            "contrasts": {
+                "landscape_video": {"map":-1, "landscape": 5, "sport": -1, "face": -1, "room": -1, "no_task": -1},
+                "sport_video":     {"map":-1, "landscape": -1, "sport": 5, "face": -1, "room": -1, "no_task": -1},
+                "room_video":      {"map":-1,"landscape": -1, "sport": -1, "face": -1, "room": 5, "no_task": -1},
+                "face_video":      {"map":-1, "landscape": -1, "sport": -1, "face": 5, "room": -1, "no_task": -1},
+                "landscape_qst":   {"mem_landscape": 3, "mem_sport": -1, "mem_face": -1, "mem_room": -1},
+                "sport_qst":       {"mem_landscape": -1, "mem_sport": 3, "mem_face": -1, "mem_room": -1},
+                "face_qst":        {"mem_landscape": -1, "mem_sport": -1, "mem_face": 3, "mem_room": -1},
+                "room_qst":        {"mem_landscape": -1, "mem_sport": -1, "mem_face": -1, "mem_room": 3},
+                "no_task":         {"no_task": 1},
+                "map_video":       {"map": 5, "landscape": -1, "sport": -1, "face": -1, "room": -1, "no_task": -1}
+            }
+        },
+        "localiser": {
+            "hrf_model": "spm",
+            "drift_model": "cosine",
+            "high_pass": 0.01,
+            "drift_order": 1,
+            "order": ["landscape", "sport", "face", "room"],
+            "contrasts": {
+                "landscape": {"landscape": 3, "sport": -1, "face": -1, "room": -1},
+                "sport":     {"landscape": -1, "sport": 3, "face": -1, "room": -1},
+                "face":      {"landscape": -1, "sport": -1, "face": 3, "room": -1},
+                "room":      {"landscape": -1, "sport": -1, "face": -1, "room": 3}
+            }
+        }
+    }
+}
